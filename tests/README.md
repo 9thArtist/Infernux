@@ -10,14 +10,31 @@ CMake presets from `.github/workflows/ci.yml`; do not mix a source checkout with
 an unrelated installed native module.
 
 ```sh
-python -m pytest tests/python/test_shader_declaration_discovery.py -q -ra
-python -m pytest tests/python tests/isolated --ignore=tests/python/test_shader_declaration_discovery.py -q -ra
+python -m pytest tests/python tests/isolated -q -ra
 ```
 
-Shader declaration discovery runs in its own process because it changes global
-builtin shader declarations. `tests/python` shares a native Editor/renderer;
+`tests/python` shares a native Editor/renderer.
 `tests/isolated` gives each lifetime or crash scenario its own native process.
 Both require the current native runtime. Missing native binaries are setup errors.
+
+Run `python -m pytest tests/python/test_inxpackage_plugins.py tests/isolated/test_editor_plugin_asset_errors.py -q`
+to check package updates and rollback. The Windows test opens real readers
+during removal, metadata publication and audio restoration. A separate test
+checks that persistent errors retain blocked backups and allow unrelated
+files to be restored.
+
+Temporary authoring projects in shared tests should inject a physics settings
+recipient or restore the previous solver configuration. The pendulum momentum
+comparison fixes the Jolt baseline at 10 velocity steps and 4 position steps,
+with one collision step per 20 ms tick for both backends.
+
+Isolated simulation tests use `tests/isolated/runtime_play.py` to enter Play,
+create probes inside the runtime world, and wait for each requested fixed step
+to finish and publish. Run the contact mutation and body publication cases with
+
+```sh
+python -m pytest tests/isolated/test_physics_callback_lifetime.py tests/isolated/test_physics_broadphase_publication.py tests/isolated/test_physics_record_lifetime.py tests/isolated/test_physics_hierarchy_publication.py -q
+```
 
 The dock-close regression drives native pointer input against real docked panels
 and the dirty-document modal, checking consecutive frames and file persistence
@@ -31,12 +48,33 @@ For installed-wheel validation, clear `PYTHONPATH` and
 `INFERNUX_NATIVE_MODULE_DIR` and pass `-o pythonpath=`. On headless Linux, use
 Xvfb and the Vulkan configuration from the desktop workflow.
 
+Run `python -m pytest tests/python/test_render_effect_runtime.py -q` to check
+live effect publication. The Bloom test preserves file length and modification
+time across an edit and verifies that repeating an unchanged publication keeps
+the same artifact revision.
+
+Run `python -m pytest tests/python/test_temporal_aa_gpu.py -q` for thin gaps,
+sky reprojection, soft shadows and distant slats. The thin-gap pan advances
+one eighth of a pixel per accepted Game view. It captures 16 consecutive
+views after eight steps and finishes their readbacks after the pan so that
+GPU polling cannot insert stationary frames into the motion sequence.
+
 The retained suites focus on scene and asset roundtrips, Play/Stop, script
 publication, Undo/Redo, GUID ownership, native lifetimes, JIT execution, rendering,
 audio and physics. Add a focused regression for a distinct failure; prefer
 extending a real workflow over another default snapshot or mock-only matrix.
 The current API and file formats are authoritative; historical migrations do not
 need a parallel test suite.
+
+Plugin startup source ownership and canonical-path reuse are checked without
+an Editor window by `tests/isolated/test_startup_source_ownership.py`; source
+retirement remains covered by `tests/isolated/test_script_domain_relocation.py`.
+
+Scene read projection reuse is covered by the Foundation-only native
+`infernux.scene_document_read_cache` case and the headless
+`tests/isolated/test_scene_document_read_cache.py` workflow. They exercise file
+revision changes, imported metadata, bounded retention, consumer ownership and
+cooked VFS mount changes without creating an Editor window or graphics device.
 
 For publication, recovery and batch correctness changes, these focused suites
 cover finalized reload history collection and runtime imports, retryable editor
@@ -72,6 +110,50 @@ CTest runs native C++ tests. Hosted desktop CI also runs the software Vulkan gat
 and the native Python suite; software drivers are test dependencies, not shipped
 renderer fallbacks.
 
+`infernux.scene_residency_soak` checks 50 unload cycles after warming the
+change journal. Each cycle waits for the Scene render graph to execute after
+activation and before Play. The fixture has no Game camera and owner callbacks
+can run even when the GPU cannot record a frame. Stop must unpublish the Play
+Worlds immediately. The fixture waits for their deferred disposal before
+unloading the authoring scene, collects cyclic proxies once per unload, then
+checks `gpu_residency_snapshot["empty_world_drain_pending"]` and outstanding
+material descriptors before sampling memory. Each drain has a five-second
+limit within the 90-second CTest timeout.
+
+`infernux.render_graph_compute_indirect` attempts a second particle submission
+before recording the first burst after reset. The scheduler must preserve the
+burst until execution or an explicit reset. `test_particle_active_views.py`
+checks the resulting particle counts and rendered pixels across restart.
+
+`test_m0_filesystem_and_echo_ring.py` exercises duplicate save notifications
+and external rewrites. On Linux it also forces identical file revisions after
+a real rewrite to check both the native history query and Python ledger.
+
+`infernux.material_document` also counts outstanding allocations during runtime
+material churn without a shader reload. This catches expired registry entries
+that retain shared allocation storage after the material destructor runs.
+The check also verifies that the surviving material is still discoverable once.
+
+The Windows gate builds a pinned SwiftShader with patches in
+`scripts/setup/patches/`. The optimizer patch keeps the shadow sampling loops
+intact. The resolve patch limits dynamic MSAA resolves to the render area.
+The compute patch bounds the shader control-flow queue, preserves scalar
+atomics for each active lane and uses a higher-order sine approximation for
+non-relaxed operations. Check rotation accuracy in `test_shader_library_geometry.py`.
+When updating this driver, check the partial
+resolve readback in `infernux.render_graph_queue_replay`, the packaged Windows
+Player smoke test, GPU continuous collision tests and the mixed-precision
+and indexed-loss cases in `tests/python/test_nn_static_operators.py`.
+
+The mesh domain audits check that an incompatible material shows the error
+surface on first use and retains its last valid rendering after an edit.
+The deformation audits compare all 15 combinations of pipeline, sample count
+and scale. Allow time for cold CPU shader compilation in those tests.
+
+The surface-discard suite compares authored clip coverage with a half-quad
+geometry reference in Forward, Forward+, Deferred and a separate depth pass.
+It checks the receiver shadow and toggles the material alpha threshold independently.
+
 Surface-discard failures retain floating-point `images.npz`, RGB PNG previews,
 and `evidence.json` (coverage metrics, frame/pass information and logs). Set
 `INFERNUX_SURFACE_DISCARD_EVIDENCE` to a persistent output directory before
@@ -97,6 +179,17 @@ Player build and runtime commands. Work on a copy of
 `tests/fixtures/multiplatform_player` under `out/`. Its acceptance harnesses verify
 startup, input, rendered output and shutdown. Hardware audio/device acceptance
 remains separate from software-driver tests.
+
+For live Web Player checks, `web_mobile_input_smoke.cjs` requests the next game
+image from the Player capture queue during presentation. Inspect
+`canvasReadbacks[].presentedFrame` alongside the independent Chromium compositor
+sample. A paused capture reads the requested frame directly because the game
+will not submit another frame.
+
+The fixture click must publish a new diagnostic after the tap. Run
+`node --test tests/acceptance/web_canvas_capture_contract.test.cjs` to verify
+that stale messages cannot pass the check and a fresh message is observable
+even if the browser schedules no further animation frames.
 
 Inspect pytest's `-ra` output: an unavailable platform, tool or device is not a
 successful validation. Keep reports and temporary probes under ignored `out/` or

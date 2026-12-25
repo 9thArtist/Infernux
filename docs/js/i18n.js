@@ -18,7 +18,7 @@ const translations = {
     "nav.community": "Community",
     "nav.download": "Download",
     "nav.roadmap": "Roadmap",
-    "nav.tutorials": "Tutorials"
+    "nav.start": "Get started"
 }, ...(pageTranslations.en || {}) },
     zh: { ...{
     "brand.footerTitle": "熔炉 · INFERNUX",
@@ -35,7 +35,7 @@ const translations = {
     "nav.community": "社区",
     "nav.download": "下载",
     "nav.roadmap": "路线图",
-    "nav.tutorials": "教程"
+    "nav.start": "开始使用"
 }, ...(pageTranslations.zh || {}) }
 };
 
@@ -99,7 +99,13 @@ function applyLanguage(lang) {
 }
 
 function toggleLanguage() {
-    applyLanguage(currentLang === 'en' ? 'zh' : 'en');
+    const next = currentLang === 'en' ? 'zh' : 'en';
+    if (requestedPageLanguage()) {
+        const url = new URL(window.location.href);
+        url.searchParams.set('lang', next);
+        window.history.replaceState(window.history.state, '', url);
+    }
+    applyLanguage(next);
 }
 
 document.addEventListener('DOMContentLoaded', function() {

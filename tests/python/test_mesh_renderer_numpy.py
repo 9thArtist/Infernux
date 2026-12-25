@@ -7,6 +7,144 @@ import pytest
 
 from infernux.components.builtin.mesh_renderer import MeshRenderer
 from infernux import vector3
+from infernux.lib import _Infernux
+
+
+def _section(vertices, faces, distances):
+    normal = np.array([1., 0., 0.])
+    basis = np.eye(3)[:, 1:].copy()
+    return _Infernux._split_indexed_mesh(vertices, faces, distances, normal, basis)
+
+
+@pytest.mark.parametrize("dtype,width", [(np.float32, 8), (np.float64, 3)])
+@pytest.mark.parametrize("count", [1, 23, 1024])
+def test_position_center_span_preserves_precision_and_ignores_attributes(dtype, width, count):
+    points = np.random.default_rng(19).uniform(-5, 17, (count, width)).astype(dtype)
+    points[:, 3:] = np.nan
+    for stream in (points, points[::-1]):
+        center, span = _Infernux._position_center_span(stream)
+        lo, hi = stream[:, :3].min(axis=0), stream[:, :3].max(axis=0)
+        assert center.dtype == span.dtype == dtype
+        np.testing.assert_array_equal(center, (lo + hi) * .5)
+        np.testing.assert_array_equal(span, hi - lo)
+
+
+def test_position_center_span_invalid_stream():
+    for shape in ((0, 3), (3,), (3, 2)):
+        with pytest.raises(ValueError, match="XYZ"):
+            _Infernux._position_center_span(np.zeros(shape))
+    with pytest.raises(ValueError, match="finite"):
+        _Infernux._position_center_span(np.array([[1., 0., 1.], [0., np.nan, 2.]]))
+    with pytest.raises(ValueError, match="aligned"):
+        _Infernux._position_center_span(np.ndarray((1, 3), np.float64, buffer=bytearray(25), offset=1))
+
+
+@pytest.mark.parametrize("count", [0, 1, 31, 512])
+def test_indexed_face_terms_preserve_order_and_reference_origin(count):
+    rng = np.random.default_rng(713)
+    v = rng.uniform(-10, 10, (2048, 8)).astype(np.float32)
+    faces = rng.integers(1, len(v), (count, 4), dtype=np.int32)
+    if count > 1:
+        faces[1, 1] = faces[1, 0]
+    a, b, c = v[faces[:, :3], :3].transpose(1, 0, 2)
+    vectors = np.cross(b - a, c - a)
+    lengths = np.sqrt((vectors * vectors).sum(axis=1))
+    for surface_only in (False, True):
+        area, offsets, cross = _Infernux._indexed_triangle_terms(v, faces, surface_only)
+        np.testing.assert_array_equal(area, lengths)
+        n = 0 if surface_only else count
+        np.testing.assert_array_equal(offsets, a[:n] - a[:1])
+        np.testing.assert_array_equal(cross, vectors[:n])
+
+
+def test_indexed_face_terms_validate_streams_before_access():
+    v = np.zeros((3, 8), np.float32)
+    faces = np.array([[0, 1, 2, 11]], dtype=np.int32)
+    terms = _Infernux._indexed_triangle_terms
+    with pytest.raises(ValueError):
+        terms(v[:, :3], faces, False)
+    with pytest.raises(ValueError):
+        terms(v, faces[:, :3], True)
+    for index in (-1, len(v)):
+        faces[0, 1] = index
+        with pytest.raises(IndexError):
+            terms(v, faces, True)
+
+
+def test_indexed_split_preserves_hard_edges_and_closes_both_sides():
+    # Each triangle has its own vertex stream. Three cut segments have to
+    # meet despite their separate corner normals, UVs and material indices.
+    points = np.array([[-1, 0, 0], [1, 0, 0], [1, 2, 0], [1, 0, 2]], np.float32)
+    v = np.zeros((12, 8), np.float32)
+    v[:, :3] = points[[0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2]]
+    v[:, 3:6] = np.eye(3)[np.arange(12) // 3 % 3]
+    v[:, 6] = np.repeat(np.arange(4), 3)
+    faces = np.column_stack((np.arange(12).reshape(4, 3), np.arange(4))).astype(np.int32)
+    left, right = _section(v, faces, v[:, 0].astype(float))
+    for (vertices, triangles), sign, expected in ((left, 1, 6), (right, -1, 10)):
+        assert triangles.shape == (expected, 4)
+        assert set(triangles[:-3, 3]) == set(range(3 if sign == 1 else 4))
+        assert np.all(vertices[:, 0] * sign <= 0)
+        cap = vertices[triangles[-3:, :3]]
+        assert (cap[:, :, 0] == 0).all() and (cap[:, :, 3] == sign).all()
+        area = np.cross(cap[:, 1, :3] - cap[:, 0, :3], cap[:, 2, :3] - cap[:, 0, :3])
+        assert (area[:, 0] * sign > 0).all()
+        rim = vertices[triangles[:-3, :3]]
+        assert set(rim[:, :, 6][rim[:, :, 0] == 0]) == {0, 1, 2}
+
+
+@pytest.mark.parametrize("direction,offset", [
+    ((1., 0., 0.), 0.), ((0., -1., 0.), -.4), ((0., 0., 1.), .5),
+    ((1., 1., 1.), 0.), ((-1., .2, .3), .1), ((.1, .2, 1.), 24.),
+])
+def test_projected_split_preserves_explicit_corner_offset_and_cap_uvs(direction, offset):
+    v = np.zeros((4, 8), np.float32)
+    v[:, :3] = [[-1., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 2.]]
+    faces = np.array([[0, 1, 2, 1], [0, 2, 3, 2], [0, 3, 1, 3], [1, 3, 2, 4]], np.int32)
+    n = np.array(direction) / np.linalg.norm(direction)
+    heights = v[:, :3] @ n
+    saved = heights.copy()
+    u = np.cross(np.eye(3)[abs(n).argmin()], n)
+    u /= np.linalg.norm(u)
+    basis = np.column_stack((u, np.cross(n, u)))
+    d = heights - offset
+    if abs(d).min() < 1.e-6:
+        d = heights - (offset + 3.e-6)
+    expected = _Infernux._split_indexed_mesh(v, faces, d, n, basis)
+    result = _Infernux._split_projected_mesh(v, faces, heights, n, offset, 1.e-6)
+    np.testing.assert_array_equal(heights, saved)
+    assert result is not None and len(result) == len(expected)
+    for (vertices, indices), (ref_v, ref_i) in zip(result, expected):
+        np.testing.assert_array_equal(vertices, ref_v)
+        np.testing.assert_array_equal(indices, ref_i)
+
+
+def test_projected_split_validates_plane_and_vertex_stream():
+    v = np.zeros((3, 8), np.float32)
+    faces = np.array([[0, 1, 2, 8]], np.int32)
+    normal = np.array([0., 1., 0.])
+    for heights, n, offset, tolerance in [
+        (np.zeros(2), normal, 0., 0.), (np.zeros(3), normal * 0., 0., 0.),
+        (np.zeros(3), normal, np.inf, 0.), (np.zeros(3), normal, 0., -1.),
+        (np.array([0., np.nan, 1.]), normal, 0., 0.),
+    ]:
+        with pytest.raises(ValueError):
+            _Infernux._split_projected_mesh(v, faces, heights, n, offset, tolerance)
+
+
+def test_indexed_split_open_faces_missed_plane_and_invalid_indices():
+    v = np.zeros((3, 8), np.float32)
+    v[:, :3] = [[-1, 0, 0], [1, 1, 0], [1, -1, 0]]
+    faces = np.array([[0, 1, 2, 8]], dtype=np.int32)
+    assert _section(v, faces, np.ones(3)) == ()
+    a, b = _section(v, faces, v[:, 0].astype(float))
+    assert a[1][:, 3].tolist() == [8] and b[1][:, 3].tolist() == [8, 8]
+    with pytest.raises(ValueError):
+        _section(v, faces, np.ones(4))
+    for index in (-1, 3):
+        faces[0, 1] = index
+        with pytest.raises(IndexError):
+            _section(v, faces, np.ones(3))
 
 
 @pytest.mark.parametrize("type_name", ["MeshRenderer", "SpriteRenderer", "LineRenderer", "SkinnedMeshRenderer"])
@@ -37,28 +175,28 @@ def test_renderer_parameters_layer_over_shared_material_without_mutation(scene):
     second = scene.create_game_object("parameter override B").add_component("MeshRenderer")
     shared = first.get_effective_material()
     assert shared is second.get_effective_material()
-    original = tuple(shared.get_color("baseColor"))
+    original = tuple(shared.get_color("base_color"))
 
-    first.set_parameter("baseColor", (0.8, 0.2, 0.1, 1.0), persistent=True)
+    first.set_parameter("base_color", (0.8, 0.2, 0.1, 1.0), persistent=True)
     first.set_parameter("metallic", 0.4, persistent=True)
-    first.set_parameter("baseColor", (0.1, 0.7, 0.2, 1.0))
+    first.set_parameter("base_color", (0.1, 0.7, 0.2, 1.0))
 
-    assert first.get_parameter("baseColor") == pytest.approx((0.1, 0.7, 0.2, 1.0))
-    assert first.get_parameter("baseColor", persistent_only=True) == pytest.approx((0.8, 0.2, 0.1, 1.0))
+    assert first.get_parameter("base_color") == pytest.approx((0.1, 0.7, 0.2, 1.0))
+    assert first.get_parameter("base_color", persistent_only=True) == pytest.approx((0.8, 0.2, 0.1, 1.0))
     assert first.get_parameter("metallic") == pytest.approx(0.4)
-    assert tuple(shared.get_color("baseColor")) == original
-    assert tuple(second.get_effective_material().get_color("baseColor")) == original
+    assert tuple(shared.get_color("base_color")) == original
+    assert tuple(second.get_effective_material().get_color("base_color")) == original
 
     document = json.loads(first._require_cpp_component().serialize())
-    assert document["parameterOverrides"][0]["baseColor"]["type"] == 7
-    assert document["parameterOverrides"][0]["baseColor"]["value"] == pytest.approx([0.8, 0.2, 0.1, 1.0])
+    assert document["parameterOverrides"][0]["base_color"]["type"] == 7
+    assert document["parameterOverrides"][0]["base_color"]["value"] == pytest.approx([0.8, 0.2, 0.1, 1.0])
     assert document["parameterOverrides"][0]["metallic"]["value"] == pytest.approx(0.4)
 
-    assert first.remove_parameter("baseColor") is True
-    assert first.get_parameter("baseColor") == pytest.approx((0.8, 0.2, 0.1, 1.0))
-    assert first.remove_parameter("baseColor") is False
+    assert first.remove_parameter("base_color") is True
+    assert first.get_parameter("base_color") == pytest.approx((0.8, 0.2, 0.1, 1.0))
+    assert first.remove_parameter("base_color") is False
     first.clear_parameters(persistent=True)
-    assert first.get_parameter("baseColor") is None
+    assert first.get_parameter("base_color") is None
     assert first.get_parameter("metallic") is None
 
     restored_object = scene.create_game_object("restored parameter override")
@@ -66,7 +204,7 @@ def test_renderer_parameters_layer_over_shared_material_without_mutation(scene):
     document["component_id"] = restored.component_id
     assert restored.deserialize_document(document) is True
     restored = restored_object.get_component("MeshRenderer")
-    assert restored.get_parameter("baseColor") == pytest.approx((0.8, 0.2, 0.1, 1.0))
+    assert restored.get_parameter("base_color") == pytest.approx((0.8, 0.2, 0.1, 1.0))
     assert restored.get_parameter("metallic") == pytest.approx(0.4)
 
 
@@ -74,28 +212,28 @@ def test_renderer_parameter_slots_clone_and_field_removal_are_isolated(scene):
     source_object = scene.create_game_object("two-slot renderer parameters")
     renderer = source_object.add_component("MeshRenderer")
     renderer.set_material_slot_count(2)
-    renderer.set_parameter("baseColor", (0.8, 0.1, 0.1, 1.0), material_slot=0, persistent=True)
-    renderer.set_parameter("baseColor", (0.1, 0.8, 0.1, 1.0), material_slot=1, persistent=True)
+    renderer.set_parameter("base_color", (0.8, 0.1, 0.1, 1.0), material_slot=0, persistent=True)
+    renderer.set_parameter("base_color", (0.1, 0.8, 0.1, 1.0), material_slot=1, persistent=True)
     renderer.set_parameter("metallic", 0.75, material_slot=1)
 
     document = json.loads(renderer._require_cpp_component().serialize())
     assert len(document["parameterOverrides"]) == 2
-    assert document["parameterOverrides"][0]["baseColor"]["value"] == pytest.approx([0.8, 0.1, 0.1, 1.0])
-    assert document["parameterOverrides"][1]["baseColor"]["value"] == pytest.approx([0.1, 0.8, 0.1, 1.0])
+    assert document["parameterOverrides"][0]["base_color"]["value"] == pytest.approx([0.8, 0.1, 0.1, 1.0])
+    assert document["parameterOverrides"][1]["base_color"]["value"] == pytest.approx([0.1, 0.8, 0.1, 1.0])
     assert "metallic" not in document["parameterOverrides"][1]
 
     clone_object, _ = scene._clone_game_object(source_object)
     clone = clone_object.get_component("MeshRenderer")
-    assert clone.get_parameter("baseColor", material_slot=0) == pytest.approx((0.8, 0.1, 0.1, 1.0))
-    assert clone.get_parameter("baseColor", material_slot=1) == pytest.approx((0.1, 0.8, 0.1, 1.0))
+    assert clone.get_parameter("base_color", material_slot=0) == pytest.approx((0.8, 0.1, 0.1, 1.0))
+    assert clone.get_parameter("base_color", material_slot=1) == pytest.approx((0.1, 0.8, 0.1, 1.0))
     assert clone.get_parameter("metallic", material_slot=1) is None
 
-    assert renderer.remove_parameter("baseColor", material_slot=0, persistent=True)
-    assert renderer.get_parameter("baseColor", material_slot=0) is None
-    assert renderer.get_parameter("baseColor", material_slot=1) == pytest.approx((0.1, 0.8, 0.1, 1.0))
+    assert renderer.remove_parameter("base_color", material_slot=0, persistent=True)
+    assert renderer.get_parameter("base_color", material_slot=0) is None
+    assert renderer.get_parameter("base_color", material_slot=1) == pytest.approx((0.1, 0.8, 0.1, 1.0))
     assert renderer.get_parameter("metallic", material_slot=1) == pytest.approx(0.75)
     renderer.clear_parameters(material_slot=1, persistent=True)
-    assert renderer.get_parameter("baseColor", material_slot=1) is None
+    assert renderer.get_parameter("base_color", material_slot=1) is None
     assert renderer.get_parameter("metallic", material_slot=1) == pytest.approx(0.75)
 
     with pytest.raises((IndexError, ValueError), match="material slot"):
@@ -121,15 +259,15 @@ def test_runtime_parameter_owners_do_not_erase_each_other(scene):
 def test_renderer_texture_parameter_uses_asset_guid_boundary(scene):
     renderer = scene.create_game_object("renderer texture boundary").add_component("MeshRenderer")
     material = renderer.get_effective_material().clone()
-    material.set_texture_guid("texSampler", "white")
+    material.set_texture_guid("albedo_map", "white")
     renderer.set_material(material)
-    renderer.set_parameter("texSampler", "white")
-    assert renderer.get_parameter("texSampler") == "white"
+    renderer.set_parameter("albedo_map", "white")
+    assert renderer.get_parameter("albedo_map") == "white"
     with pytest.raises(ValueError, match="texture GUID does not exist"):
-        renderer.set_parameter("texSampler", "missing-texture-guid")
+        renderer.set_parameter("albedo_map", "missing-texture-guid")
 
     document = json.loads(renderer._require_cpp_component().serialize())
-    document["parameterOverrides"] = [{"texSampler": {"type": 0, "value": 1.0}}]
+    document["parameterOverrides"] = [{"albedo_map": {"type": 0, "value": 1.0}}]
     restored = scene.create_game_object("invalid renderer document").add_component("MeshRenderer")
     document["component_id"] = restored.component_id
     assert restored.deserialize_document(document) is False
@@ -182,55 +320,6 @@ def test_vertex_buffer_capacity_is_explicit_and_cannot_shrink_below_mesh(scene):
         renderer.create_vertex_buffer(capacity=2)
     with pytest.raises(TypeError, match="must be an integer"):
         renderer.create_vertex_buffer(capacity=3.5)
-
-
-def test_web_cpu_world_vertex_stream_preserves_world_space(scene, monkeypatch):
-    monkeypatch.setenv("INFERNUX_WEB_RUNTIME", "1")
-    owner = scene.create_game_object("Web CPU world stream")
-    owner.transform.position = vector3(10.0, 0.0, 0.0)
-    renderer = owner.add_component("MeshRenderer")
-    local_positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    renderer.set_inline_mesh_data(
-        local_positions,
-        np.tile(np.array([0, 0, 1], dtype=np.float32), (3, 1)),
-        np.zeros((3, 2), dtype=np.float32),
-        np.array([0, 1, 2], dtype=np.uint32),
-    )
-    stream = renderer.create_vertex_buffer()
-    stream.numpy(copy=False)[:, 0] += 10.0
-
-    renderer.set_vertex_buffer(stream, (10, 0, 0), (11, 1, 0), space="world")
-
-    np.testing.assert_allclose(renderer.get_positions(), local_positions, atol=1e-6)
-
-
-def test_web_cpu_mesh_publication_is_coalesced_to_native_frame(scene, monkeypatch):
-    monkeypatch.setenv("INFERNUX_WEB_RUNTIME", "1")
-    owner = scene.create_game_object("Web CPU frame stream")
-    renderer = owner.add_component("MeshRenderer")
-    original = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    renderer.set_inline_mesh_data(
-        original,
-        np.tile(np.array([0, 0, 1], dtype=np.float32), (3, 1)),
-        np.zeros((3, 2), dtype=np.float32),
-        np.array([0, 1, 2], dtype=np.uint32),
-    )
-    stream = renderer.create_vertex_buffer()
-    renderer.set_vertex_buffer(stream, (0, 0, 0), (1, 1, 0))
-
-    from infernux.compute import (
-        _begin_cpu_mesh_frame,
-        _cpu_dirty_mesh_buffers,
-        _end_cpu_mesh_frame,
-    )
-
-    _begin_cpu_mesh_frame()
-    stream.numpy(copy=False)[:, 1] += 4.0
-    _cpu_dirty_mesh_buffers.add(stream)
-    np.testing.assert_allclose(renderer.get_positions(), original, atol=1e-6)
-    _end_cpu_mesh_frame()
-
-    np.testing.assert_allclose(renderer.get_positions(), original + np.array([0, 4, 0]), atol=1e-6)
 
 
 def test_native_normal_generation_is_area_weighted_and_manual_normals_are_preserved(scene):

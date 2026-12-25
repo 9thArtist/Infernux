@@ -261,6 +261,18 @@ KERNEL_OPCODE_SPECS: Mapping[str, KernelOpcodeSpec] = {
         frozenset({"interface", "inverted"}),
         _ALL_STAGES,
     ),
+    "force_stack_velocity": KernelOpcodeSpec(
+        True,
+        9,
+        frozenset(),
+        _ALL_STAGES,
+    ),
+    "load_external_buffer": KernelOpcodeSpec(
+        True,
+        1,
+        frozenset({"interface"}),
+        _ALL_STAGES,
+    ),
     "collide_scene": KernelOpcodeSpec(
         False,
         7,
@@ -447,7 +459,7 @@ def validate_instruction_semantics(
         )
     if opcode == "event_enqueue" and not operand_types:
         raise KernelSemanticError("kernel event_enqueue requires a condition operand")
-    if set(immediates) != set(spec.immediate_names):
+    if set(immediates) != spec.immediate_names:
         raise KernelSemanticError(
             f"kernel opcode {opcode!r} immediates must be {sorted(spec.immediate_names)}"
         )
@@ -462,14 +474,18 @@ def validate_instruction_semantics(
     _validate_opcode_types(opcode, result_type, tuple(operand_types), immediates)
 
 
+_F32 = TypeRef(ValueType.F32)
+_BOOL = TypeRef(ValueType.BOOL)
+
+
 def _validate_opcode_types(
     opcode: str,
     result_type: TypeRef | None,
     operands: tuple[TypeRef, ...],
     immediates: Mapping[str, Any],
 ) -> None:
-    f32 = TypeRef(ValueType.F32)
-    bool_type = TypeRef(ValueType.BOOL)
+    f32 = _F32
+    bool_type = _BOOL
     if opcode == "constant":
         _validate_literal(result_type, immediates["value"])
     elif opcode == "load_parameter":
@@ -988,6 +1004,31 @@ def _validate_opcode_types(
             raise KernelSemanticError("SDF collision interface cannot be empty")
         if type(immediates["inverted"]) is not bool:
             raise KernelSemanticError("SDF collision inverted must be a boolean")
+    elif opcode == "force_stack_velocity":
+        simulation_vec3 = TypeRef(ValueType.VEC3, CoordinateSpace.SIMULATION)
+        if result_type != simulation_vec3 or operands != (
+            simulation_vec3,
+            simulation_vec3,
+            simulation_vec3,
+            f32,
+            simulation_vec3,
+            f32,
+            simulation_vec3,
+            f32,
+            f32,
+        ):
+            raise KernelSemanticError(
+                "kernel force_stack_velocity requires simulation-space position, velocity, "
+                "gravity, drag, vortex_axis, vortex_strength, attractor_target, "
+                "attractor_strength and delta_time"
+            )
+    elif opcode == "load_external_buffer":
+        if result_type != TypeRef(ValueType.VEC4) or operands != (TypeRef(ValueType.I32),):
+            raise KernelSemanticError(
+                "kernel load_external_buffer requires one i32 index operand and a vec4 result"
+            )
+        if type(immediates["interface"]) is not str or not immediates["interface"].strip():
+            raise KernelSemanticError("Sample External Buffer interface cannot be empty")
     elif opcode == "collide_scene":
         simulation_vec3 = TypeRef(ValueType.VEC3, CoordinateSpace.SIMULATION)
         if operands != (

@@ -3,9 +3,13 @@ from __future__ import annotations
 from typing import Any, List, NotRequired, Optional, Sequence, Tuple, TypedDict, Union
 import numpy as np
 import numpy.typing as npt
+from infernux.compute import Buffer
 from infernux.lib import PenetrationResult, RaycastHit
+from infernux.lib import PhysicsBackend as PhysicsBackend
 from infernux.components.builtin.collider import Collider
-from .joint_batch import HingeJointBatch as HingeJointBatch
+from infernux.nn import Tensor
+from ._rigid_adjoint import ConstraintGradients as ConstraintGradients, RecordedConstraintStep as RecordedConstraintStep
+from .participant import Participant as Participant, PhysicsBuildPlan as PhysicsBuildPlan
 
 
 class RaycastBatchProfile(TypedDict):
@@ -38,6 +42,21 @@ class RaycastBatchOutput(TypedDict):
     profile: NotRequired[RaycastBatchProfile]
 
 
+class RaycastDeviceOutput(TypedDict):
+    hit: Buffer
+    point: Buffer
+    normal: Buffer
+    distance: Buffer
+    count: NotRequired[int]
+    world_id: NotRequired[int]
+    simulation_epoch: NotRequired[int]
+    fixed_step_index: NotRequired[int]
+    query_generation: NotRequired[int]
+
+
+class RigidbodyStateSelection: ...
+
+
 class Physics:
     """Global physics system for raycasting and spatial queries."""
 
@@ -52,7 +71,10 @@ class Physics:
                             collider_b: Any, position_b: Any, rotation_b: Any) -> Optional[PenetrationResult]: ...
 
     @staticmethod
-    def get_rigidbody_states(rigidbodies: List[Any], out: Optional[dict[str, Any]] = ...,
+    def prepare_rigidbody_states(rigidbodies: Sequence[Any] | RigidbodyStateSelection,
+                                  *, fields: Optional[Sequence[str]] = ...) -> RigidbodyStateSelection: ...
+    @staticmethod
+    def get_rigidbody_states(rigidbodies: Sequence[Any] | RigidbodyStateSelection, out: Optional[dict[str, Any]] = ...,
                              *, fields: Optional[Sequence[str]] = ...) -> dict[str, Any]: ...
     @staticmethod
     def reset_rigidbodies(rigidbodies: Sequence[Any], state: dict[str, Any]) -> None: ...
@@ -83,7 +105,7 @@ class Physics:
     @staticmethod
     def set_contact_event_stream_enabled(enabled: bool = ..., *, include_triggers: bool = ...) -> None: ...
     @staticmethod
-    def get_contact_events() -> dict[str, Any]: ...
+    def get_contact_events(*, min_relative_speed: float = 0.0) -> dict[str, Any]: ...
     @staticmethod
     def set_contact_impulse_stream_enabled(enabled: bool = ...) -> None: ...
     @staticmethod
@@ -157,6 +179,12 @@ class Physics:
         query_triggers: bool = ...,
         profile: bool = ...,
     ) -> RaycastBatchOutput: ...
+
+    @staticmethod
+    def raycast_into(
+        origins: npt.NDArray[np.float32] | Buffer, directions: npt.NDArray[np.float32] | Buffer, out: RaycastDeviceOutput,
+        max_distance: float = ..., layer_mask: Optional[int] = ..., query_triggers: bool = ...,
+    ) -> RaycastDeviceOutput: ...
 
     @staticmethod
     def raycast_all(
@@ -241,4 +269,15 @@ class Physics:
     def get_ignore_collision(collider1: Any, collider2: Any) -> bool: ...
 
 
-__all__ = ["Physics"]
+def differentiable_rigid_step(
+    qpos: Tensor, qvel: Tensor, solved_acceleration: Tensor, body_parameters: Tensor, frozen_axes: Tensor,
+) -> tuple[Tensor, Tensor]: ...
+def differentiable_contact_force(
+    residual: Tensor, diagonal: Tensor, coefficients: Tensor, *, mode: str,
+) -> Tensor: ...
+
+
+__all__ = [
+    "Physics", "Participant", "PhysicsBuildPlan", "ConstraintGradients", "RecordedConstraintStep",
+    "differentiable_rigid_step", "differentiable_contact_force",
+]

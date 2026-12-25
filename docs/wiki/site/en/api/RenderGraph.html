@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/tutorials.html" class="nav-priority">Tutorials</a>
+                <a href="/start.html" class="nav-priority">Tutorials</a>
                 <a href="/wiki/site/en/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">Roadmap</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">Community</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="Breadcrumb">
-        <a href="/tutorials.html">Tutorials</a>
+        <a href="/start.html">Tutorials</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/en/api/index.html">API</a>
@@ -338,6 +338,7 @@ class in <b>infernux.rendergraph</b>
 <p>A declarative render graph that defines texture resources and render passes.</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p>Declare a transient texture with <code>create_texture()</code>. Use <code>write_color()</code> or <code>write_depth()</code> on <a href="RenderPassBuilder.html">RenderPassBuilder</a> to select the attachment and <code>set_clear()</code> to specify a clear value. Pass the same handle to subsequent readers so the graph can track dependencies.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="constructors">Constructors<a class="headerlink" href="#constructors" title="Permanent link">&para;</a></h2>

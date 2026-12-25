@@ -15,6 +15,7 @@ Discovery strategies:
 from __future__ import annotations
 
 import ast
+from infernux._source_kinds import is_host_python_source
 import importlib.util
 import os
 from infernux.engine.path_utils import is_path_within, path_key
@@ -24,7 +25,9 @@ from typing import Dict, Optional, Set
 
 from infernux.engine.project_context import (
     get_assets_root,
+    get_render_script_index,
     get_project_root,
+    script_file_exists,
     temporary_script_import_paths,
 )
 
@@ -99,6 +102,46 @@ def _expression_name(node: ast.AST, aliases: dict[str, str]) -> str:
     return ""
 
 
+def _inheritance(tree: ast.Module) -> _SourceInheritance:
+    aliases: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                aliases[alias.asname or alias.name.split(".", 1)[0]] = alias.name
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    aliases[alias.asname or alias.name] = alias.name
+    classes = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            bases = tuple(
+                name
+                for base in node.bases
+                if (name := _expression_name(base, aliases))
+            )
+            classes.append((node.name, bases))
+    return _SourceInheritance(tuple(classes))
+
+
+_IGNORED_DIRS = {"__pycache__", "build", "dist", ".venv", "venv", ".runtime"}
+
+
+def _index_render_script(index: dict, runtime_path: str, source: str) -> None:
+    """Capture declarations before stripping source. Resolve plugin bases at runtime."""
+    relative = runtime_path.removeprefix("Assets/")
+    *folders, name = relative.split("/")
+    if name.startswith("_") or any(d.startswith(".") or d in _IGNORED_DIRS for d in folders):
+        return
+    effect = "render_effect_feature" in source
+    bases = []
+    if "class" in source:
+        tree = ast.parse(source.lstrip("\ufeff"), filename=runtime_path)
+        bases = [(cls, parents) for cls, parents in _inheritance(tree).classes if parents]
+    if bases or effect:
+        index[relative] = {"classes": bases, "effect": effect}
+
+
 def _read_source_inheritance(file_path: str) -> _SourceInheritance:
     normalized = path_key(file_path)
     try:
@@ -115,25 +158,7 @@ def _read_source_inheritance(file_path: str) -> _SourceInheritance:
     except (OSError, SyntaxError, ValueError):
         result = _SourceInheritance()
     else:
-        aliases: dict[str, str] = {}
-        for node in tree.body:
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    aliases[alias.asname or alias.name.split(".", 1)[0]] = alias.name
-            elif isinstance(node, ast.ImportFrom):
-                for alias in node.names:
-                    if alias.name != "*":
-                        aliases[alias.asname or alias.name] = alias.name
-        classes = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                bases = tuple(
-                    name
-                    for base in node.bases
-                    if (name := _expression_name(base, aliases))
-                )
-                classes.append((node.name, bases))
-        result = _SourceInheritance(tuple(classes))
+        result = _inheritance(tree)
     _source_inheritance_cache[normalized] = (*signature, result)
     return result
 
@@ -145,6 +170,12 @@ def _candidate_source_paths(search_root: str, roots: set[str]) -> list[str]:
     importing ordinary component scripts while still finding subclasses whose
     source never spells RenderPipeline/RenderPass directly.
     """
+    index = get_render_script_index()
+    if index is not None:
+        sources = [(os.path.join(search_root, *path.split("/")), _SourceInheritance(tuple(row["classes"])))
+                   for path, row in index.items() if row["classes"]]
+        return _select_inherited_sources(sources, roots)
+
     sources: list[tuple[str, _SourceInheritance]] = []
     bytecode: list[str] = []
     for dirpath, dirs, filenames in os.walk(search_root):
@@ -152,17 +183,21 @@ def _candidate_source_paths(search_root: str, roots: set[str]) -> list[str]:
             name
             for name in dirs
             if not name.startswith(".")
-            and name not in {"__pycache__", "build", "dist", ".venv", "venv", ".runtime"}
+            and name not in _IGNORED_DIRS
         ]
         for filename in filenames:
             if filename.startswith("_"):
                 continue
             full = os.path.join(dirpath, filename)
-            if filename.endswith(".py"):
+            if is_host_python_source(filename):
                 sources.append((full, _read_source_inheritance(full)))
             elif filename.endswith(".pyc"):
                 bytecode.append(full)
 
+    return _select_inherited_sources(sources, roots) + bytecode
+
+
+def _select_inherited_sources(sources: list[tuple[str, _SourceInheritance]], roots: set[str]) -> list[str]:
     known = set(roots)
     selected: list[str] = []
     selected_paths: set[str] = set()
@@ -181,9 +216,6 @@ def _candidate_source_paths(search_root: str, roots: set[str]) -> list[str]:
                 if normalized not in selected_paths:
                     selected_paths.add(normalized)
                     selected.append(file_path)
-    # Packaged projects contain only curated bytecode, which cannot be
-    # inspected cheaply. Preserve the existing unconditional player behavior.
-    selected.extend(bytecode)
     return selected
 
 
@@ -199,6 +231,25 @@ def invalidate_discovery_cache(source_path: str | None = None) -> None:
         _loaded_script_stamps.pop(path_key(source_path), None)
     for conflicts in _catalog_name_conflicts.values():
         conflicts.clear()
+
+
+def retire_rejected_discovery_source(source_path: str, error: str) -> bool:
+    """Drop the failed source from the pipeline/pass/effect catalog."""
+    from infernux.renderstack.render_effect_compiler import (
+        _registered_effect_source_paths, _retire_source_effect_features,
+    )
+
+    key = path_key(source_path)
+    name = _loaded_script_modules.get(key)
+    if name is None and key not in _registered_effect_source_paths():
+        return False
+    if name is not None:
+        sys.modules.pop(name, None)
+    _retire_source_effect_features(source_path)
+    _loaded_scripts.discard(key)
+    _script_import_failures[key] = error
+    invalidate_discovery_cache(source_path)
+    return True
 
 
 def discovery_import_failures() -> dict[str, str]:
@@ -233,7 +284,8 @@ def discovery_name_conflicts(kind: str = "pipeline") -> dict[str, tuple[str, ...
     return dict(_catalog_name_conflicts[kind])
 
 
-def script_may_affect_pipeline_catalog(file_path: str, event_type: str = "modified") -> bool:
+def script_may_affect_pipeline_catalog(file_path: str, event_type: str = "modified", *,
+                                     published_pipeline: bool | None = None) -> bool:
     """Return whether one script mutation can change the pipeline catalog.
 
     Ordinary component scripts must not trigger project-wide pipeline
@@ -251,6 +303,10 @@ def script_may_affect_pipeline_catalog(file_path: str, event_type: str = "modifi
         # A deleted or moved pipeline source can no longer be inspected, but
         # the discovery cache still remembers that it previously contributed.
         return True
+    if published_pipeline is not None:
+        # ModuleBatch has inspected the actual declarations of this accepted
+        # source. Reopening disk could classify different, unaccepted bytes.
+        return published_pipeline
     if str(event_type or "").lower() == "deleted" or not os.path.isfile(file_path):
         _pipeline_source_classification.pop(normalized, None)
         return False
@@ -337,15 +393,25 @@ def discover_effect_features() -> None:
     if _effect_feature_scripts_loaded:
         return
     search_root = get_assets_root()
-    if not search_root or not os.path.isdir(search_root):
+    if not search_root:
         return
+    candidates = _effect_source_paths(search_root)
+    _import_source_paths(dict.fromkeys((*candidates, *_known_project_sources(search_root))))
+    _effect_feature_scripts_loaded = True
+
+
+def _effect_source_paths(search_root: str) -> list[str]:
+    index = get_render_script_index()
+    if index is not None:
+        return [os.path.join(search_root, *path.split("/"))
+                for path, row in index.items() if row["effect"]]
     candidates: list[str] = []
     for dirpath, dirs, filenames in os.walk(search_root):
         dirs[:] = [
             name
             for name in dirs
             if not name.startswith(".")
-            and name not in {"__pycache__", "build", "dist", ".venv", "venv", ".runtime"}
+            and name not in _IGNORED_DIRS
         ]
         for filename in filenames:
             if filename.startswith("_"):
@@ -358,7 +424,7 @@ def discover_effect_features() -> None:
                 # .effect feature never silently vanishes after cooking.
                 candidates.append(full)
                 continue
-            if not filename.endswith(".py"):
+            if not is_host_python_source(filename):
                 continue
             try:
                 with open(full, "r", encoding="utf-8", errors="ignore") as stream:
@@ -370,8 +436,7 @@ def discover_effect_features() -> None:
                         candidates.append(full)
             except OSError:
                 continue
-    _import_source_paths(dict.fromkeys((*candidates, *_known_project_sources(search_root))))
-    _effect_feature_scripts_loaded = True
+    return candidates
 
 
 # -- Internal helpers -------------------------------------------------------
@@ -390,7 +455,7 @@ def _ensure_user_scripts_loaded(*keywords: str) -> None:
     """
     project_root = get_project_root()
     search_root = get_assets_root()
-    if not project_root or not search_root or not os.path.isdir(search_root):
+    if not project_root or not search_root:
         return
 
     candidates = _candidate_source_paths(search_root, set(keywords))
@@ -398,29 +463,65 @@ def _ensure_user_scripts_loaded(*keywords: str) -> None:
     _import_source_paths(dict.fromkeys((*candidates, *known_sources)))
 
 
+def _published_path(key: str) -> str:
+    # Windows identity keys are uppercased. An archive lookup needs the
+    # original spelling, including the .pyc suffix and all parent folders.
+    module = sys.modules.get(_loaded_script_modules.get(key))
+    return getattr(module, "__file__", None) or key
+
+
 def _known_project_sources(search_root: str) -> list[str]:
     from infernux.renderstack.render_effect_compiler import _registered_effect_source_paths
 
-    return sorted(path for path in set(_loaded_script_modules) | _registered_effect_source_paths()
-                  if is_path_within(path, search_root) and os.path.isfile(path))
+    known = set(_loaded_script_modules) | _registered_effect_source_paths()
+    return sorted(path for path in map(_published_path, known)
+                  if is_path_within(path, search_root) and script_file_exists(path))
 
 
 def _import_source_paths(paths) -> None:
     """Import explicit project source paths through the shared discovery cache."""
+    from infernux.components.script_loader import _bind_reload_source_owner, get_script_error_by_path
+    from infernux.engine.path_utils import resolved_path
+    from infernux.engine.reload.modules import coordinator_for_path
+
     _prune_deleted_loaded_scripts()
     for full in paths:
         fn = os.path.basename(full)
         is_pyc = fn.endswith(".pyc")
         norm = path_key(full)
-        if norm in _loading_script_paths:
+        if norm in _loading_script_paths or (not is_pyc and get_script_error_by_path(full)):
             continue
-        try:
-            stat = os.stat(full)
-        except OSError:
-            continue
-        stamp = (stat.st_mtime_ns, stat.st_size)
+        # Cooked modules can live exclusively in the mounted archive. Use the
+        # same generation and bytecode reader as a normal Player import.
+        registry = None
+        if is_pyc:
+            from infernux.engine.platform_player_bootstrap import mounted_project_vfs
+
+            registry = mounted_project_vfs(full)
+        if registry is not None:
+            entry = registry.stat(full)
+            if entry is None:
+                continue
+            stamp = (entry.generation, entry.raw_bytes)
+        else:
+            try:
+                stat = os.stat(full)
+            except OSError:
+                continue
+            stamp = (stat.st_mtime_ns, stat.st_size)
 
         if norm in _loaded_scripts and _loaded_script_stamps.get(norm) == stamp:
+            continue
+
+        coordinator = coordinator_for_path(full)
+        state = coordinator.states.get(resolved_path(full)) if coordinator is not None else None
+        if state is not None:
+            if state.status == "active":
+                record = coordinator.graph.module_for_path(full)
+                _loaded_scripts.add(norm)
+                _loaded_script_modules[norm] = record.id.module_name
+                _loaded_script_stamps[norm] = stamp
+                _script_import_failures.pop(norm, None)
             continue
 
         mod_name = _loaded_script_modules.get(norm)
@@ -428,7 +529,12 @@ def _import_source_paths(paths) -> None:
             # A reversible path encoding is stable and collision-free; neither
             # process addresses nor truncated hashes are source identities.
             mod_name = "_infernux_disc_" + norm.encode("utf-8").hex()
-        spec = importlib.util.spec_from_file_location(mod_name, full)
+        loader = None
+        if registry is not None:
+            from infernux.engine.script_source import _PlayerBytecodeLoader
+
+            loader = _PlayerBytecodeLoader(mod_name, full)
+        spec = importlib.util.spec_from_file_location(mod_name, full, loader=loader)
         if spec and spec.loader:
             mod = importlib.util.module_from_spec(spec)
             previous = sys.modules.get(mod_name)
@@ -450,10 +556,11 @@ def _import_source_paths(paths) -> None:
                             code = compile(stream.read(), full, "exec", dont_inherit=True)
                         exec(code, mod.__dict__)
             except Exception as exc:
-                if previous is None:
-                    sys.modules.pop(mod_name, None)
-                else:
-                    sys.modules[mod_name] = previous
+                sys.modules.pop(mod_name, None)
+                if previous is not None:
+                    from infernux.components.script_loader import _retire_reload_source_owner
+                    _retire_reload_source_owner(full, module_name=mod_name)
+                retire_rejected_discovery_source(full, str(exc))
                 _loaded_scripts.discard(norm)
                 _script_import_failures[norm] = f"{type(exc).__name__}: {exc}"
                 continue
@@ -464,13 +571,14 @@ def _import_source_paths(paths) -> None:
                 # or restoration of its previous published namespace.
                 invalidate_discovery_cache()
             _loaded_scripts.add(norm)
+            _bind_reload_source_owner(full, mod_name, mod)
             _loaded_script_modules[norm] = mod_name
             _loaded_script_stamps[norm] = stamp
             _script_import_failures.pop(norm, None)
 
 
 def _prune_deleted_loaded_scripts() -> None:
-    """Drop cache entries for scripts removed from disk."""
+    """Drop cache entries for scripts no longer present in the active project."""
     from infernux.renderstack.render_effect_compiler import (
         _registered_effect_source_paths, _retire_source_effect_features,
     )
@@ -479,14 +587,14 @@ def _prune_deleted_loaded_scripts() -> None:
     registered_sources = {path for path in _registered_effect_source_paths()
                           if assets_root and is_path_within(path, assets_root)}
     for norm in set(_loaded_scripts) | set(_loaded_script_modules) | set(_script_import_failures) | registered_sources:
-        if os.path.exists(norm):
+        if script_file_exists(_published_path(norm)):
             continue
         _loaded_scripts.discard(norm)
         _loaded_script_stamps.pop(norm, None)
         _script_import_failures.pop(norm, None)
         _retire_source_effect_features(norm)
         mod_name = _loaded_script_modules.pop(norm, "")
-        if mod_name:
+        if mod_name.startswith("_infernux_disc_"):
             sys.modules.pop(mod_name, None)
 
 
@@ -505,7 +613,9 @@ def _collect_subclasses(
             continue
         visited.add(cls)
         pending.extend(cls.__subclasses__())
-        name = getattr(cls, name_attr, "")
+        # A derived implementation can be used directly without publishing a
+        # second catalog entry under its parent's name.
+        name = vars(cls).get(name_attr)
         if name and not name.startswith("_") and _is_live_class(cls):
             candidates.setdefault(name, []).append(cls)
     conflicts: dict[str, tuple[str, ...]] = {}
@@ -545,21 +655,15 @@ def _is_live_class(cls: type) -> bool:
             return False
         if cls.__module__ != published_module:
             return False
-    # In player/packaged builds there is no hot-reload, so every loaded
-    # class is live by definition.
-    if os.environ.get("_INFERNUX_PLAYER_MODE"):
-        return True
-    if not src:
-        return True
-    if not os.path.exists(src):
+    # Cooked modules can have a VFS origin with no host file. Their published
+    # namespace still changes when the next scene imports its scripts.
+    if src and not os.environ.get("_INFERNUX_PLAYER_MODE") and not os.path.exists(src):
         return False
-    if any(value is cls for value in vars(mod).values()):
-        return True
     owner = mod
     for part in cls.__qualname__.split("."):
         if part == "<locals>":
-            return False
+            return any(value is cls for value in vars(mod).values())
         owner = getattr(owner, part, None)
         if owner is None:
-            return False
+            return any(value is cls for value in vars(mod).values())
     return owner is cls

@@ -155,7 +155,7 @@
                 <span class="logo-text">Infernux</span>
             </a>
             <div class="nav-links" id="primary-navigation">
-                <a href="/tutorials.html" class="nav-priority">Tutorials</a>
+                <a href="/start.html" class="nav-priority">Tutorials</a>
                 <a href="/wiki/site/en/api/index.html" class="active" aria-current="page">API</a>
                 <a href="/roadmap.html">Roadmap</a>
                 <a href="https://infernux-engine.discourse.group/" class="nav-priority">Community</a>
@@ -308,7 +308,7 @@
         <main class="api-main" id="main-content">
             
     <nav class="doc-breadcrumb" aria-label="Breadcrumb">
-        <a href="/tutorials.html">Tutorials</a>
+        <a href="/start.html">Tutorials</a>
         <span aria-hidden="true">/</span>
         
         <a href="/wiki/site/en/api/index.html">API</a>
@@ -339,6 +339,7 @@ class in <b>infernux.renderstack</b>
 <p>Scene singleton that binds reusable Effect assets to pipeline stages.</p>
 <!-- USER CONTENT START -->
 <p>description</p>
+<p>Use <code>RenderStack.instance(scene)</code> to find the stack for a particular scene. If an effect disappears after a pipeline change, compare <code>effect_stages</code> and <code>orphan_effect_slots</code> to check whether its stage still exists. Inspect <code>effect_binding_error</code> for binding failures and <code>effect_compile_errors</code> for compilation failures.</p>
 <!-- USER CONTENT END -->
 
 <h2 id="properties">Properties<a class="headerlink" href="#properties" title="Permanent link">&para;</a></h2>

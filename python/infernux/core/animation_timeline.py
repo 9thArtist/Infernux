@@ -14,8 +14,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import struct
 import uuid
+from bisect import bisect_left
 from dataclasses import dataclass, field
+from operator import attrgetter
 from typing import List, Optional, Tuple
 
 Vec3 = List[float]
@@ -44,6 +47,25 @@ APPLY_ABSOLUTE = "absolute"
 APPLY_MODES: Tuple[str, ...] = (APPLY_ADDITIVE, APPLY_ABSOLUTE)
 
 
+# Version 1 uses a UTF-8 string table and a contiguous little-endian transform
+# stream. Values keep the full precision of the validated authoring document.
+_TIMELINE_MAGIC = b"INXTLN01"
+_HEADER = struct.Struct("<8sdI")
+_TRANSFORM = struct.Struct("<10dB")
+_CURVES_V1 = (INTERP_CONSTANT, INTERP_LINEAR, INTERP_EASE_IN, INTERP_EASE_OUT, INTERP_EASE_IN_OUT)
+
+
+def encode_timeline(document: dict) -> bytes:
+    timeline = AnimationTimeline.from_dict(document)
+    names = [timeline.name, timeline.apply_mode, *(k.stable_id for k in timeline.keyframes)]
+    table = json.dumps(names, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    stream = bytearray(_HEADER.pack(_TIMELINE_MAGIC, timeline.duration, len(table)))
+    stream.extend(table)
+    for k in timeline.keyframes:
+        stream.extend(_TRANSFORM.pack(k.time, *k.position, *k.rotation, *k.scale, _CURVES_V1.index(k.interp)))
+    return bytes(stream)
+
+
 def _apply_interp(mode: str, u: float) -> float:
     """Remap a normalized 0..1 segment parameter *u* by interpolation *mode*."""
     if u <= 0.0:
@@ -65,46 +87,65 @@ def _lerp3(a: Vec3, b: Vec3, w: float) -> Vec3:
     return [a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w]
 
 
-def sample_sorted_keys(keys: List["TimelineKeyframe"], t: float) -> Optional[Tuple[Vec3, Vec3, Vec3]]:
-    """Sample ``(position, rotation, scale)`` at *t* from an already time-sorted list.
+_key_time = attrgetter("time")
 
-    Hot-path helper shared by :meth:`AnimationTimeline.sample` (editor) and the
-    runtime (which caches the sorted list once per state, avoiding a per-frame
-    re-sort).  ``keys`` MUST be sorted ascending by ``time``.
+
+def sample_sorted_keys(keys: List["TimelineKeyframe"], t: float) -> Optional[Tuple[Vec3, Vec3, Vec3]]:
+    """Sample independent position, rotation and scale lists from sorted keys."""
+    return _sample_pose(keys, t, False)
+
+
+def _sample_pose(keys, t, borrow, times=None):
+    """Sample position, rotation, and scale from keys sorted by ascending time.
+
+    Playback consumes the vectors synchronously and stores a flattened pose.
+    All other callers receive independent, mutable samples.
     """
     if not keys:
         return None
     if t <= keys[0].time:
         k = keys[0]
+        if borrow:
+            return k.position, k.rotation, k.scale
         return (list(k.position), list(k.rotation), list(k.scale))
-    if t >= keys[-1].time:
+    if not t < keys[-1].time:
         k = keys[-1]
+        if borrow:
+            return k.position, k.rotation, k.scale
         return (list(k.position), list(k.rotation), list(k.scale))
-    for i in range(1, len(keys)):
-        a = keys[i - 1]
-        b = keys[i]
-        if a.time <= t <= b.time:
-            span = b.time - a.time
-            u = 0.0 if span <= 1e-9 else (t - a.time) / span
-            w = _apply_interp(b.interp, u)  # b.interp = transition INTO b
-            return (
-                _lerp3(a.position, b.position, w),
-                _lerp3(a.rotation, b.rotation, w),
-                _lerp3(a.scale, b.scale, w),
-            )
-    k = keys[-1]
-    return (list(k.position), list(k.rotation), list(k.scale))
+    # At an exact key time the first segment ending there owns the sample.
+    # This matters for hold curves and for multiple keys at the same time.
+    i = (bisect_left(times, t, 1, len(keys) - 1) if times is not None
+         else bisect_left(keys, t, 1, len(keys) - 1, key=_key_time))
+    a, b = keys[i - 1], keys[i]
+    span = b.time - a.time
+    u = 0.0 if span <= 1e-9 else (t - a.time) / span
+    w = _apply_interp(b.interp, u)
+    if borrow:
+        return (
+            a.position if a.position == b.position else _lerp3(a.position, b.position, w),
+            a.rotation if a.rotation == b.rotation else _lerp3(a.rotation, b.rotation, w),
+            a.scale if a.scale == b.scale else _lerp3(a.scale, b.scale, w),
+        )
+    return (
+        _lerp3(a.position, b.position, w),
+        _lerp3(a.rotation, b.rotation, w),
+        _lerp3(a.scale, b.scale, w),
+    )
 
 
 def _vec3(v, location: str) -> Vec3:
     if type(v) is not list or len(v) != 3:
         raise TypeError(f"{location} must be an array of three finite numbers")
-    if any(not isinstance(item, (int, float)) or isinstance(item, bool) for item in v):
-        raise TypeError(f"{location} must be an array of three finite numbers")
-    result = [float(item) for item in v]
-    if not all(math.isfinite(item) for item in result):
+    # This is the inner loop of timeline import. Validate the three values
+    # directly, keeping a private, editable list for every keyframe.
+    for item in v:
+        if not isinstance(item, (int, float)) or isinstance(item, bool):
+            raise TypeError(f"{location} must be an array of three finite numbers")
+    x, y, z = float(v[0]), float(v[1]), float(v[2])
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
         raise ValueError(f"{location} must contain finite numbers")
-    return result
+    return [x, y, z]
 
 
 @dataclass
@@ -255,15 +296,39 @@ class AnimationTimeline:
             return False
 
     @classmethod
+    def _from_cooked(cls, payload: bytes) -> "AnimationTimeline":
+        if len(payload) < _HEADER.size:
+            raise ValueError("Incomplete timeline header")
+        magic, duration, length = _HEADER.unpack_from(payload)
+        if magic != _TIMELINE_MAGIC or not math.isfinite(duration) or duration < 0.0:
+            raise ValueError("Invalid timeline header")
+        offset = _HEADER.size + length
+        if offset > len(payload):
+            raise ValueError("Incomplete timeline string table")
+        table = json.loads(payload[_HEADER.size:offset].decode("utf-8"))
+        if (type(table) is not list or len(table) < 2 or type(table[0]) is not str
+                or table[1] not in APPLY_MODES or len(payload) - offset != (len(table) - 2) * _TRANSFORM.size):
+            raise ValueError("Invalid timeline string table or transform count")
+        keys = []
+        for index, row in enumerate(_TRANSFORM.iter_unpack(memoryview(payload)[offset:]), 2):
+            if row[10] >= len(_CURVES_V1) or not all(map(math.isfinite, row)):
+                raise ValueError("Invalid timeline transform or interpolation")
+            keys.append(TimelineKeyframe(row[0], list(row[1:4]), list(row[4:7]), list(row[7:10]),
+                                         _CURVES_V1[row[10]], table[index]))
+        cls._validate_keyframe_ids(keys)
+        return cls(table[0], duration, table[1], keys)
+
+    @classmethod
     def load(cls, path: str) -> Optional["AnimationTimeline"]:
-        if not path or not os.path.isfile(path):
+        if not path:
             return None
         try:
-            from infernux.core.asset_document import read_asset_document
-            data = read_asset_document(path)
-            if not isinstance(data, dict):
-                return None
-            tl = cls.from_dict(data)
+            if os.path.splitext(path)[1].casefold() == ".inxtl":
+                from infernux.engine.platform_player_bootstrap import read_project_bytes
+                tl = cls._from_cooked(read_project_bytes(path))
+            else:
+                from infernux.core.asset_document import read_asset_document
+                tl = cls.from_dict(read_asset_document(path))
             tl.file_path = path
             tl.name = os.path.splitext(os.path.basename(path))[0]
             return tl

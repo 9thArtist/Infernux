@@ -22,6 +22,10 @@ from typing import Optional, Dict, Any, TYPE_CHECKING, List
 import threading
 import weakref
 
+# Loading the Engine package eagerly would import components during their
+# own bootstrap. Resolve the module once, but look up ownership per instance.
+_reload_owners = None
+
 
 def _default_lifecycle_method(function):
     """Mark framework no-ops so runtime dispatch only schedules real overrides."""
@@ -59,10 +63,11 @@ if TYPE_CHECKING:
     from infernux.lib import GameObject, Transform
 
 from ._component_native import ComponentNativeMixin
-from ._component_lifecycle import ComponentLifecycleMixin
+from ._component_lifecycle import ComponentLifecycleMixin, _empty_lifecycle_hook
 from ._component_physics import ComponentPhysicsMixin
 from ._component_coroutine import ComponentCoroutineMixin
 from ._component_serialization import ComponentSerializationMixin
+from . import fields as _fields
 
 
 class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysicsMixin, ComponentCoroutineMixin, ComponentSerializationMixin):
@@ -190,6 +195,22 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         Overriding ``__init__`` is enforced as a ``TypeError`` at class
         creation time (see ``__init_subclass__``).
         """
+        global _reload_owners
+        if _reload_owners is None:
+            from infernux.engine.reload import owners as _reload_owners
+        reload_owner = _reload_owners.owner_for(type(self))
+        self._reload_owner = reload_owner.child() if reload_owner is not None else None
+        self._script_path = ""
+        if reload_owner is not None:
+            if reload_owner.coordinator is not None:
+                source = reload_owner.coordinator.graph.module_for_name(type(self).__module__)
+                if source is not None:
+                    self._script_path = source.source_path
+            if not self._script_path:
+                # 050 binds a source owner per published script without a
+                # coordinator; the owner still carries the canonical path.
+                paths = getattr(reload_owner, "paths", ())
+                self._script_path = next(iter(paths), "") if paths else ""
         # Generate stable component ID immediately (thread-safe)
         with InxComponent._id_lock:
             self._component_id = InxComponent._next_component_id
@@ -238,20 +259,10 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
 
     def _init_serialized_fields(self):
         """Initialize all serialized fields with their default values."""
-        from .fields import (
-            SerializedFieldDescriptor,
-            copy_serialized_field_default,
-            get_serialized_fields,
-        )
-        fields = get_serialized_fields(self.__class__)
-        for name, metadata in fields.items():
-            descriptor = next(
-                (base.__dict__[name] for base in self.__class__.__mro__ if name in base.__dict__),
-                None,
-            )
-            default_value = copy_serialized_field_default(metadata)
+        for name, metadata, descriptor in _fields._default_fields(type(self)):
+            default_value = _fields.copy_serialized_field_default(metadata)
 
-            if isinstance(descriptor, SerializedFieldDescriptor):
+            if descriptor is not None:
                 # CDS-backed fields: write default to C++ store.
                 if (descriptor._cds_class_id is not None
                         and self._cds_slot is not None
@@ -266,9 +277,6 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
                         values = {}
                         self.__dict__["_field_values"] = values
                     values[name] = default_value
-            elif hasattr(descriptor, '_is_cpp_property'):
-                # Skip ALL CppProperty descriptors — their values come from C++.
-                continue
             elif metadata.default is not None:
                 setattr(self, name, default_value)
 
@@ -323,6 +331,10 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         if self._is_destroyed:
             return
         value = bool(value)
+        if value and self.__dict__.get('_initialization_error') is not None:
+            # Repairing the source reconstructs a fresh component. Toggling a
+            # failed instance cannot bypass its incomplete initialization.
+            return
         previous = bool(self._enabled)
         if self._enabled == value and getattr(self, '_cpp_component', None) is None:
             return
@@ -333,7 +345,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
             # Keep the Python mirror authoritative for direct lifecycle calls
             # made before the next native state synchronization.  The native
             # proxy remains authoritative for the actual scene traversal.
-            self._enabled = value
+            self._enabled = value and self.__dict__.get('_initialization_error') is None
             if previous != value:
                 from ._component_lifecycle import notify_runtime_component_changed
                 notify_runtime_component_changed(self)
@@ -382,6 +394,63 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
     def component_id(self) -> int:
         """Get the stable component ID (assigned at construction)."""
         return self._component_id
+
+    @property
+    def is_active_and_enabled(self) -> bool:
+        """Return True when both this component is enabled and its GameObject is active in hierarchy (Unity Behaviour.isActiveAndEnabled)."""
+        if self._is_destroyed or not self.enabled:
+            return False
+        go = self._try_get_game_object()
+        return bool(go is not None and go.is_active_in_hierarchy())
+
+    @property
+    def name(self) -> str:
+        """Get the name of the attached GameObject (Unity Component.name)."""
+        go = self._try_get_game_object()
+        if go is not None:
+            return go.name
+        return self._component_name
+
+    @name.setter
+    def name(self, value: str) -> None:
+        """Set the name of the attached GameObject (Unity Component.name)."""
+        self.game_object.name = str(value)
+
+    # ========================================================================
+    # Unity-aligned component lookup & attachment shortcuts (snake_case)
+    # ========================================================================
+
+    def get_component(self, component_type: Any) -> Any:
+        """Return the component of *component_type* attached to the same GameObject, or None."""
+        return self.game_object.get_component(component_type)
+
+    def try_get_component(self, component_type: Any) -> tuple[bool, Any]:
+        """Return ``(found, component)`` for *component_type* on the same GameObject."""
+        return self.game_object.try_get_component(component_type)
+
+    def get_components(self, component_type: Any = None) -> List[Any]:
+        """Return all matching components attached to the same GameObject."""
+        return self.game_object.get_components(component_type)
+
+    def get_component_in_children(self, component_type: Any, include_inactive: bool = False) -> Any:
+        """Return the first matching component on this GameObject or any of its children."""
+        return self.game_object.get_component_in_children(component_type, include_inactive)
+
+    def get_components_in_children(self, component_type: Any = None, include_inactive: bool = False) -> List[Any]:
+        """Return all matching components on this GameObject and its children."""
+        return self.game_object.get_components_in_children(component_type, include_inactive)
+
+    def get_component_in_parent(self, component_type: Any, include_inactive: bool = False) -> Any:
+        """Return the first matching component on this GameObject or any of its ancestors."""
+        return self.game_object.get_component_in_parent(component_type, include_inactive)
+
+    def get_components_in_parent(self, component_type: Any = None, include_inactive: bool = False) -> List[Any]:
+        """Return all matching components on this GameObject and its ancestors."""
+        return self.game_object.get_components_in_parent(component_type, include_inactive)
+
+    def add_component(self, component_type: Any) -> Any:
+        """Attach a new component of *component_type* to the same GameObject."""
+        return self.game_object.add_component(component_type)
     
     # ========================================================================
     # Internal methods (called by the engine)
@@ -400,6 +469,19 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
     # Lifecycle methods (override in subclasses)
     # ========================================================================
     
+    def build_physics(self, plan):
+        """Cold declaration after owner/fields/assets are ready, before Awake.
+
+        Register public compute.Work recipes and named persistent state through
+        the provided PhysicsBuildPlan. Runtime stages execute natively; do not
+        query or advance physics here. Runtime attach uses the Host preparation
+        service; its result is available before Awake. Accepted schema changes
+        or a new native/World binding create a fresh initialized generation.
+        Ordinary disable/enable preserves the same state.
+        """
+        pass
+
+    @_empty_lifecycle_hook
     def awake(self):
         """
         Called when the component first becomes active in the hierarchy.
@@ -407,6 +489,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
     
+    @_empty_lifecycle_hook
     def start(self):
         """
         Called before the first update, after all awake() calls.
@@ -437,7 +520,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
 
     @_default_lifecycle_method
     def physics_pre_step(self, fixed_delta_time: float):
-        """Called after Collider input is synchronized and before Jolt steps.
+        """Called after Collider input is synchronized and before the physics backend steps.
 
         Use this boundary for batched custom-solver work and impulses that must
         affect the current fixed step. It uses the same immutable lifecycle
@@ -447,7 +530,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
 
     @_default_lifecycle_method
     def physics_post_step(self, fixed_delta_time: float):
-        """Called after Jolt results and Rigidbody transforms are published.
+        """Called after the physics backend publishes results and Rigidbody transforms.
 
         Use this boundary to consume solved poses or schedule work for the next
         fixed step. Do not start a second physics loop from this callback.
@@ -521,6 +604,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         else:
             go.remove_py_component(self)
 
+    @_empty_lifecycle_hook
     def on_destroy(self):
         """
         Called when the component is being destroyed.
@@ -528,6 +612,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
 
+    @_empty_lifecycle_hook
     def on_enable(self):
         """
         Called when the component becomes enabled.
@@ -535,6 +620,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
 
+    @_empty_lifecycle_hook
     def on_disable(self):
         """
         Called when the component becomes disabled.
@@ -542,6 +628,21 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         Disabling the script itself does not stop Unity-style coroutines; deactivating
         the owning GameObject does.
         """
+        pass
+
+    @_default_lifecycle_method
+    def on_application_focus(self, has_focus: bool):
+        """Called when gameplay gains or loses focus (Unity OnApplicationFocus)."""
+        pass
+
+    @_default_lifecycle_method
+    def on_application_pause(self, pause_status: bool):
+        """Called when gameplay simulation pauses or resumes (Unity OnApplicationPause)."""
+        pass
+
+    @_default_lifecycle_method
+    def on_application_quit(self):
+        """Called on active components before gameplay stops or exits (Unity OnApplicationQuit)."""
         pass
 
     def on_inspector_gui(self, ctx) -> None:
@@ -587,6 +688,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
 
+    @_empty_lifecycle_hook
     def on_after_deserialize(self):
         """
         Called after component fields have been deserialized.
@@ -599,6 +701,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
 
+    @_empty_lifecycle_hook
     def on_before_serialize(self):
         """
         Called before component fields are serialized.
@@ -670,6 +773,10 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
         """
         pass
 
+    def on_joint_break(self, joint):
+        """Called when a Joint on this GameObject breaks in a completed fixed step."""
+        pass
+
     def on_draw_gizmos(self):
         """
         Called every frame in the editor to draw gizmos for this component.
@@ -691,7 +798,7 @@ class InxComponent(ComponentNativeMixin, ComponentLifecycleMixin, ComponentPhysi
 
     def on_draw_gizmos_selected(self):
         """
-        Called every frame in the editor ONLY when this object is selected.
+        Called each editor frame while the object is selected.
 
         Use this for gizmos that should only appear when the user is
         inspecting this specific object.

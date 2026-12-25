@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import Optional, Any, TYPE_CHECKING
 import weakref
 
+from infernux.execution import close_component_execution
 from infernux.lib import GameObject
+from infernux.physics.participant import _retire_component_physics
+from ._component_lifecycle import notify_runtime_component_added, notify_runtime_component_removed
+from . import fields as _fields
 
 if TYPE_CHECKING:
     from infernux.lib import Transform
@@ -69,7 +73,7 @@ class ComponentNativeMixin:
                     # Script lifecycles invalidate their owner binding directly.
                     if valid and not self._tracks_scene_structure_binding():
                         return cached
-                    current = int(getattr(scene, "structure_version"))
+                    current = self._native_binding_scene_revision()
                 except (RuntimeError, TypeError, ValueError):
                     current, valid = None, False
                 if valid and current == version:
@@ -87,13 +91,7 @@ class ComponentNativeMixin:
             if self._game_object is not go:
                 self._game_object = go
                 self._game_object_ref = weakref.ref(go)
-            scene = getattr(self, "_native_scene", None)
-            try:
-                self._game_object_bound_version = (
-                    int(getattr(scene, "structure_version")) if scene is not None else None
-                )
-            except (RuntimeError, TypeError, ValueError):
-                self._game_object_bound_version = None
+            self._game_object_bound_version = self._native_binding_scene_revision()
             return go
         # Use weak reference if available for safety
         if self._game_object_ref is not None:
@@ -154,6 +152,17 @@ class ComponentNativeMixin:
         self._remove_from_active_registry()
 
         self._game_object = game_object
+        if game_object is not None:
+            # Formal attach boundary; only reference declarations are visited.
+            # Numeric lists are never read/walked here or by field getters.
+            if references := _fields._owner_fields(type(self)):
+                from .value_ownership import object_owner, bind_scene_value
+                identity = object_owner(game_object)
+                for name, metadata in references:
+                    raw = _fields.get_raw_field_value(self, name)
+                    bound = bind_scene_value(raw, metadata, identity)
+                    if bound is not raw:
+                        setattr(self, name, bound)
         self.__dict__.pop("_game_object_bound_version", None)
         # Also store weak reference for safe access
         if game_object is not None:
@@ -167,7 +176,6 @@ class ComponentNativeMixin:
                 elif all(item is not self for item in lst):
                     lst.append(self)
                 self._registered_go_id = go_id
-                from ._component_lifecycle import notify_runtime_component_added
                 notify_runtime_component_added(self)
         else:
             self._game_object_ref = None
@@ -188,7 +196,6 @@ class ComponentNativeMixin:
             if not lst:
                 _registry.pop(old_id, None)
         self._registered_go_id = None
-        from ._component_lifecycle import notify_runtime_component_removed
         notify_runtime_component_removed(self)
 
     def _bind_native_component(self, cpp_component, game_object=None):
@@ -196,6 +203,7 @@ class ComponentNativeMixin:
         # DontDestroyOnLoad refreshes world-scoped handles by rebinding the
         # same proxy.  Registered callbacks still belong to this component.
         same_native_proxy = self._cpp_component is cpp_component and cpp_component is not None
+        previous_physics = self.__dict__.get('_physics_build_plan')
         self._cpp_component = cpp_component
         self._native_handle = getattr(cpp_component, "handle", None) if cpp_component is not None else None
         self._native_scene = getattr(game_object, "scene", None) if game_object is not None else None
@@ -213,6 +221,13 @@ class ComponentNativeMixin:
             self._execution_order = int(cpp_component.execution_order)
             self._enabled = bool(cpp_component.enabled)
             self._sync_coroutine_scheduler_state()
+            self.__dict__['_physics_preparing'] = not cpp_component._preparation_ready
+            if previous_physics is not None and '_play_domain_retirement_owner' not in self.__dict__:
+                from infernux.engine.runtime_worlds import component_world_id
+                world = previous_physics._world()
+                if not same_native_proxy or world is None or world.identity != component_world_id(self):
+                    from infernux.physics.participant import _queue_component_physics
+                    _queue_component_physics(self, rebuild=True)
 
     def _sync_native_state(
         self,
@@ -239,22 +254,24 @@ class ComponentNativeMixin:
 
     def _invalidate_native_binding(self, *, release_fields: bool = True):
         """Invalidate native references after scene rebuild/destruction."""
-        self.__dict__.pop("_transform_cache", None)
+        state = self.__dict__
+        state.pop("_transform_cache", None)
         if release_fields:
+            # A destroy callback can acquire fresh work after the first close.
+            owner = state.get("_reload_owner")
+            if "_runtime_execution_scope" in state or (owner is not None and not owner.closed):
+                close_component_execution(self)
+            _retire_component_physics(self)
             self._release_component_data_slot()
-        self._cpp_component = None
-        self._native_handle = None
-        self._native_scene = None
-        self._bound_structure_version = None
-        self._native_game_object_handle = None
-        self._enabled = False
-        self._awake_called = False
-        self._has_started = False
-        self._is_destroyed = True
-        self._remove_from_active_registry()
-        self._game_object = None
-        self._game_object_ref = None
-        self.__dict__.pop("_game_object_bound_version", None)
+        # Only private data owned by the native binding. Avoid running the
+        # UI/serialized-field assignment machinery for every cleared handle.
+        state.update(_cpp_component=None, _native_handle=None, _native_scene=None,
+                     _bound_structure_version=None, _native_game_object_handle=None,
+                     _enabled=False, _awake_called=False, _has_started=False, _is_destroyed=True)
+        if state.get('_registered_go_id') is not None:
+            self._remove_from_active_registry()
+        state['_game_object'] = state['_game_object_ref'] = None
+        state.pop("_game_object_bound_version", None)
 
     def _detach_native_binding_for_replacement(self):
         """Detach for script reload without invoking the user's on_destroy hook."""
@@ -279,6 +296,9 @@ class ComponentNativeMixin:
     def _cancel_play_domain_replacement(self) -> None:
         """Release the cleanup owner after rollback has rebound this instance."""
         self.__dict__.pop("_play_domain_retirement_owner", None)
+        if self.__dict__.get('_physics_build_plan') is not None:
+            from infernux.physics.participant import _restore_component_physics_activation
+            _restore_component_physics_activation(self)
 
     def _tracks_scene_structure_binding(self) -> bool:
         """Inspector builtin wrappers may need a Play-rebuild rebind.
@@ -289,24 +309,41 @@ class ComponentNativeMixin:
         """
         return bool(getattr(self, "_is_builtin_component_wrapper", False))
 
+    _cached_scene_cls = None
+    _cached_scene_structure_fget = None
+
     def _capture_bound_structure_version(self) -> None:
         if not self._tracks_scene_structure_binding():
             self._bound_structure_version = None
             return
-        try:
-            scene = getattr(self, "_native_scene", None)
-            self._bound_structure_version = (
-                int(getattr(scene, "structure_version")) if scene is not None else None
-            )
-        except (TypeError, ValueError, AttributeError, RuntimeError):
-            self._bound_structure_version = None
+        self._bound_structure_version = self._native_binding_scene_revision()
 
     def _native_binding_scene_revision(self):
-        scene = getattr(self, "_native_scene", None)
+        scene = self.__dict__.get("_native_scene")
         if scene is None:
             return None
+        cls = type(scene)
+        if cls is ComponentNativeMixin._cached_scene_cls:
+            try:
+                return int(ComponentNativeMixin._cached_scene_structure_fget(scene))
+            except (TypeError, ValueError, AttributeError, RuntimeError):
+                return None
+        prop = getattr(cls, "_component_lifetime_version", None)
+        if prop is None:
+            prop = getattr(cls, "structure_version", None)
+        fget = getattr(prop, "fget", None)
+        if fget is not None:
+            ComponentNativeMixin._cached_scene_cls = cls
+            ComponentNativeMixin._cached_scene_structure_fget = fget
+            try:
+                return int(fget(scene))
+            except (TypeError, ValueError, AttributeError, RuntimeError):
+                return None
         try:
-            return int(getattr(scene, "structure_version"))
+            rev = getattr(scene, "_component_lifetime_version", None)
+            if rev is None:
+                rev = getattr(scene, "structure_version")
+            return int(rev)
         except (TypeError, ValueError, AttributeError, RuntimeError):
             return None
 
@@ -333,22 +370,34 @@ class ComponentNativeMixin:
 
     def _get_bound_native_component(self):
         """Return the native component if still alive, otherwise invalidate it."""
-        cleanup_binding = self.__dict__.get("_native_cleanup_binding")
-        if cleanup_binding is not None and not self._is_destroyed:
-            return cleanup_binding[0]
+        inst_dict = self.__dict__
+        if "_native_cleanup_binding" in inst_dict and not self._is_destroyed:
+            return inst_dict["_native_cleanup_binding"][0]
         cpp_component = self._cpp_component
         if cpp_component is None:
             return None
-        if not self._tracks_scene_structure_binding():
+        if not self._is_builtin_component_wrapper:
             return cpp_component
         if self._is_destroyed:
             self._invalidate_native_binding()
             return None
         bound = self._bound_structure_version
-        if bound is not None and self._native_binding_scene_revision() == bound:
-            return cpp_component
+        scene = inst_dict.get("_native_scene")
+        current_rev = None
+        if scene is not None:
+            fget = ComponentNativeMixin._cached_scene_structure_fget
+            if fget is not None and type(scene) is ComponentNativeMixin._cached_scene_cls:
+                try:
+                    current_rev = fget(scene)
+                    if bound is not None and current_rev == bound:
+                        return cpp_component
+                except RuntimeError:
+                    current_rev = None
+            else:
+                current_rev = self._native_binding_scene_revision()
+                if bound is not None and current_rev == bound:
+                    return cpp_component
         handle = self._native_handle
-        scene = self._native_scene
         if handle is not None and scene is not None:
             try:
                 resolved = scene._resolve_native_component(handle, self)
@@ -358,8 +407,9 @@ class ComponentNativeMixin:
                 self._invalidate_native_binding()
                 return None
             self._cpp_component = resolved
-            if self._tracks_scene_structure_binding():
-                self._capture_bound_structure_version()
+            self._bound_structure_version = (
+                int(current_rev) if current_rev is not None else self._native_binding_scene_revision()
+            )
             return resolved
         try:
             comp_id = int(cpp_component.component_id)

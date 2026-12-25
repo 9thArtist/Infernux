@@ -29,7 +29,7 @@ def test_batch_write_preserves_field_ranges_and_publishes_changes(native_storage
         pass
 
     journal = RuntimeChangeJournal()
-    scheduler = RuntimeExecutionScheduler(name="batch-values", change_journal=journal)
+    scheduler = RuntimeExecutionScheduler(name="batch-values", change_journal=journal, world_id=0)
     components = [Derived(), Derived()]
     try:
         cursor = journal.create_cursor("batch-values")
@@ -56,6 +56,35 @@ def test_batch_write_preserves_field_ranges_and_publishes_changes(native_storage
         scheduler.clear()
 
 
+def test_destroy_retires_work_created_by_the_callback_once():
+    events = []
+
+    class Resource:
+        def __init__(self, name):
+            self.name = name
+
+        def close(self):
+            events.append(self.name)
+
+    class Probe(InxComponent):
+        def acquire(self, phase):
+            self.__dict__["_runtime_execution_scope"] = (None, Resource(phase + " execution"))
+            self.__dict__["_physics_build_plan"] = Resource(phase + " physics")
+
+        def on_destroy(self):
+            events.append("destroy")
+            self.acquire("callback")
+
+    component = Probe()
+    assert component._call_awake()
+    component.acquire("initial")
+    component._call_on_destroy()
+    component._call_on_destroy()
+    assert events == ["initial physics", "initial execution", "destroy", "callback execution", "callback physics"]
+    assert "_runtime_execution_scope" not in component.__dict__
+    assert "_physics_build_plan" not in component.__dict__
+
+
 def test_batch_rejects_mixed_classes_before_accessing_colliding_slots():
     class First(InxComponent):
         value: float = 1.0
@@ -66,7 +95,10 @@ def test_batch_rejects_mixed_classes_before_accessing_colliding_slots():
     first, second = First(), Second()
     try:
         assert first._cds_class_id != second._cds_class_id
-        assert first._cds_slot == second._cds_slot
+        # Different layouts can reuse the same row index. Slot generations are
+        # store-wide identities and must stay distinct across layout reuse.
+        assert first._cds_slot[0] == second._cds_slot[0]
+        assert first._cds_slot[1] != second._cds_slot[1]
         with pytest.raises(TypeError, match="same concrete type"):
             batch_read([first, second], "value")
         with pytest.raises(TypeError, match="same concrete type"):
@@ -265,6 +297,13 @@ def test_batch_values_reserve_configure_save_and_reopen(tmp_path, native_storage
         source = np.arange(12, dtype=np.float32).reshape(2, 6)[:, ::2]
         batch_write(components, source, "position")
         np.testing.assert_array_equal(batch_read(components, "position"), source)
+        buffered = batch_read(components, fields=("count", "active", "position"))
+        assert [value.dtype for value in buffered.values()] == ["int32", "uint32", "float32"]
+        np.testing.assert_array_equal(buffered["active"].numpy(), [[0], [1]])
+        batch_write(components, buffered, fields=("count", "active", "position"))
+        assert [component.count for component in components] == [0, 5]
+        for value in buffered.values():
+            value.close()
         path = tmp_path / "batch-values.json"
         document = components[1]._serialize_fields_document()
         path.write_text(json.dumps(document), encoding="utf-8")

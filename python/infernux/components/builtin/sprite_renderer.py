@@ -11,7 +11,8 @@ wrapper — the two are parallel, same-level renderer types.
 
 from __future__ import annotations
 
-from typing import Optional
+from dataclasses import replace
+from typing import Mapping, Optional, Sequence
 
 from infernux.components.builtin_component import BuiltinComponent, CppProperty
 from infernux.components.fields import FieldType
@@ -62,9 +63,8 @@ class SpriteRenderer(BuiltinComponent):
 
     # ── CppProperty descriptors (scalar fields → C++) ───────────────
     #
-    # IMPORTANT: Python descriptor names MUST match ``cpp_attr`` so that
-    # ``_record_builtin_property(comp, cpp_attr, ...)`` → ``setattr``
-    # goes through the CppProperty descriptor and reaches C++.
+    # Match each Python descriptor name to cpp_attr so undo and redo
+    # reach the native setter through CppProperty.
 
     sprite_guid = CppProperty(
         "sprite_guid",
@@ -120,8 +120,8 @@ class SpriteRenderer(BuiltinComponent):
     # ── Private runtime state ───────────────────────────────────────
 
     _sprite_material = None
-    _sprite_frames: list = []
-    _sprite_frames_by_id: dict = {}
+    _sprite_frames: Sequence = []
+    _sprite_frames_by_id: Mapping = {}
     _tex_w: int = 0
     _tex_h: int = 0
     _last_frame_id: str = ""
@@ -269,22 +269,14 @@ class SpriteRenderer(BuiltinComponent):
             if isinstance(candidate, dict)
             else ""
         )
-        adb = _get_asset_database()
-        asset_path = adb.get_path_from_guid(guid) if adb else ""
-        if not asset_path:
-            raise ValueError("sprite texture is missing from the Asset Database")
-        from infernux.core.asset_types import (
-            TextureType,
-            TextureImportSettings,
-            read_asset_metadata,
-        )
+        from infernux.core.assets import AssetManager
 
-        settings = TextureImportSettings.from_dict(read_asset_metadata(asset_path, guid=guid))
-        if settings.texture_type is not TextureType.SPRITE:
+        sheet = AssetManager._sprite_sheet(guid)
+        if sheet is None:
+            raise ValueError("sprite texture is missing from the Asset Database")
+        if not sheet.frames:
             raise ValueError("SpriteRenderer requires a texture imported as Sprite")
-        if not settings.sprite_frames:
-            raise ValueError("SpriteRenderer requires at least one persisted SpriteFrame")
-        frame_ids = {frame.stable_id for frame in settings.sprite_frames}
+        frame_ids = sheet.by_id
         if requested_frame_id and requested_frame_id not in frame_ids:
             raise ValueError(
                 f"SpriteFrame '{requested_frame_id}' does not belong to the selected texture"
@@ -295,7 +287,7 @@ class SpriteRenderer(BuiltinComponent):
             or (
                 current_frame_id
                 if current_frame_id in frame_ids
-                else settings.sprite_frames[0].stable_id
+                else sheet.frames[0].stable_id
             )
         )
         return {"sprite_guid": guid, "frame_id": frame_id}
@@ -361,7 +353,8 @@ class SpriteRenderer(BuiltinComponent):
     @property
     def sprite_frames(self) -> list:
         """Currently loaded sprite frames (read-only at runtime)."""
-        return list(self._sprite_frames)
+        # Authoring frames are mutable. Keep edits to a returned list local.
+        return [replace(frame) for frame in self._sprite_frames]
 
     @property
     def frame_count(self) -> int:
@@ -376,6 +369,7 @@ class SpriteRenderer(BuiltinComponent):
             render_asset_reference_field, _record_builtin_property,
         )
         from infernux.engine.ui.inspector_utils import _render_color_bar
+        from infernux.engine.ui.igui import IGUI
 
         labels = ["Sprite", "Material", "Color", "Frame", "Flip X", "Flip Y"]
         lw = max_label_w(ctx, labels)
@@ -439,8 +433,8 @@ class SpriteRenderer(BuiltinComponent):
             ctx.begin_disabled(frame_count <= 1)
             if frame_count:
                 frame_number = current_index + 1
-                selected_number = int(ctx.int_slider(
-                    "##sprite_frame", frame_number,
+                selected_number = int(IGUI.slider_int(
+                    ctx, "##sprite_frame", frame_number,
                     1 if current_index >= 0 else 0, frame_count,
                 ))
             else:
@@ -556,7 +550,7 @@ class SpriteRenderer(BuiltinComponent):
         frag = getattr(mat, 'frag_shader_name', None)
         native = getattr(mat, '_native', None) or getattr(mat, 'native', mat)
         path = getattr(native, 'file_path', '') or ''
-        return frag == 'Sprite Unlit' and not path
+        return frag == 'infernux/sprite/unlit' and not path
 
     # ── Internals ───────────────────────────────────────────────────
 
@@ -695,15 +689,15 @@ class SpriteRenderer(BuiltinComponent):
             return
         from infernux.core.material import Material
         mat = Material.create_unlit()
-        mat.frag_shader_name = "Sprite Unlit"
+        mat.frag_shader_name = "infernux/sprite/unlit"
         mat.surface_type = "opaque"
         mat.alpha_clip_enabled = True
         mat.alpha_clip_threshold = 0.5
         # Material identity is native ownership, not its display name. A runtime
         # component ID would change the embedded scene document on every reopen.
         mat._native.name = "Sprite Unlit (Generated)"
-        mat.set_color("baseColor", 1.0, 1.0, 1.0, 1.0)
-        mat.set_vector4("uvRect", 0.0, 0.0, 1.0, 1.0)
+        mat.set_color("base_color", 1.0, 1.0, 1.0, 1.0)
+        mat.set_vector4("uv_rect", 0.0, 0.0, 1.0, 1.0)
         self._sprite_material = mat._native
         self._material_ready = True
         cpp.set_material(0, mat._native)
@@ -726,39 +720,17 @@ class SpriteRenderer(BuiltinComponent):
             self._apply_texture_to_material()
             return
 
-        adb = _get_asset_database()
-        asset_path = adb.get_path_from_guid(guid)
-        if not asset_path:
-            self._apply_texture_to_material()
-            return
+        from infernux.core.assets import AssetManager
 
-        from infernux.core.asset_types import read_asset_metadata
-        meta = read_asset_metadata(asset_path, guid=guid)
-        if meta is None:
-            self._apply_texture_to_material()
-            return
-
-        self._tex_w = int(meta.get("width", 0))
-        self._tex_h = int(meta.get("height", 0))
-
-        tex_type = meta.get("texture_type", "default")
-        if tex_type == "sprite":
-            raw_frames = meta.get("sprite_frames", [])
-            if type(raw_frames) is not list:
-                raise TypeError("texture sprite_frames must be an array")
-
-            from infernux.core.asset_types import SpriteFrame
-            self._sprite_frames = [SpriteFrame.from_dict(f) for f in raw_frames]
-            self._sprite_frames_by_id = {
-                frame.stable_id: frame for frame in self._sprite_frames
-            }
-            if len(self._sprite_frames_by_id) != len(self._sprite_frames):
-                raise ValueError("texture sprite frame stable_id values must be unique")
-
+        sheet = AssetManager._sprite_sheet(guid)
+        if sheet is not None:
+            self._tex_w, self._tex_h = sheet.width, sheet.height
+            self._sprite_frames = sheet.frames
+            self._sprite_frames_by_id = sheet.by_id
         self._apply_texture_to_material()
 
     def _apply_texture_to_material(self):
-        """Bind this sprite's texSampler without modifying the shared asset."""
+        """Bind this sprite's albedo_map without modifying the shared asset."""
         cpp = self._cpp_component
         if cpp is not None:
             cpp._publish_sprite_texture()
@@ -774,7 +746,7 @@ class SpriteRenderer(BuiltinComponent):
         fy = cpp.flip_y
         # Default: full texture
         u, v, su, sv = 0.0, 0.0, 1.0, 1.0
-        ds_x, ds_y = 1.0, 1.0  # displayScale for aspect-fit centering
+        ds_x, ds_y = 1.0, 1.0  # display_scale for aspect-fit centering
 
         if self._sprite_frames and self._tex_w > 0 and self._tex_h > 0:
             frame = (
@@ -817,7 +789,7 @@ class SpriteRenderer(BuiltinComponent):
             v = v + sv
             sv = -sv
 
-        # displayScale tells the shader what fraction of the quad the sprite
+        # display_scale tells the shader what fraction of the quad the sprite
         # occupies.  The shader centers the image and discards outside pixels.
         cpp._publish_sprite_uv((u, v, su, sv), (ds_x, ds_y, 0.0, 0.0))
         self._last_frame_id = frame_id

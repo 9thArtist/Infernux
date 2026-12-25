@@ -10,9 +10,7 @@ const pageConfigs = {
     index: [],
     start: ["bilingual-page.js"],
     changelog: ["bilingual-page.js"],
-    learn: ["learn.js", "bilingual-page.js"],
     roadmap: ["roadmap.js", "bilingual-page.js"],
-    tutorials: ["tutorials.js", "bilingual-page.js"],
     download: ["download.js", "bilingual-page.js"],
 };
 
@@ -94,7 +92,13 @@ function applyLanguage(lang) {
 }
 
 function toggleLanguage() {
-    applyLanguage(currentLang === 'en' ? 'zh' : 'en');
+    const next = currentLang === 'en' ? 'zh' : 'en';
+    if (requestedPageLanguage()) {
+        const url = new URL(window.location.href);
+        url.searchParams.set('lang', next);
+        window.history.replaceState(window.history.state, '', url);
+    }
+    applyLanguage(next);
 }
 
 document.addEventListener('DOMContentLoaded', function() {
