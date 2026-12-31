@@ -199,6 +199,20 @@ void InxRenderer::PrepareSceneAssets(bool waitForMeshUploads)
         }
         if (const auto *persistent = manager.GetRuntimePersistentScene())
             SceneRenderExtractor::PrepareSceneMaterials(*persistent);
+        (void)GetParticleGpuSystemManager();
+        if (!inactiveDraws.empty()) {
+            std::vector<std::shared_ptr<InxMaterial>> inactiveMaterials;
+            std::unordered_set<const InxMaterial *> seenMaterials;
+            seenMaterials.reserve(inactiveDraws.size());
+            for (const auto &dc : inactiveDraws) {
+                if (dc.material && seenMaterials.insert(dc.material.get()).second &&
+                    CanPreviewMaterialOnMesh(dc.material)) {
+                    inactiveMaterials.push_back(dc.material);
+                }
+            }
+            if (!inactiveMaterials.empty())
+                PrefetchMeshMaterials(inactiveMaterials);
+        }
     }
     m_vkCore->PrepareSceneAssets(required, waitForMeshUploads);
     SDL_PumpEvents();
@@ -241,14 +255,28 @@ void InxRenderer::WarmUIMaterials(const std::vector<UIShaderMaterialBinding> &sc
 
 void InxRenderer::PrefetchMeshMaterials(const std::vector<std::shared_ptr<InxMaterial>> &materials)
 {
+    if (materials.empty())
+        return;
     const auto *current = WorldExecutionScope::Current();
-    const auto world = current ? current->id : PrimaryScreenWorldId();
+    uint64_t world = current ? current->id : PrimaryScreenWorldId();
+    if (world == 0)
+        world = SceneManager::Instance().CurrentWorld().id;
+    bool matchedGraph = false;
     for (auto &[id, graph] : m_gameRenderGraphs) {
         if (!graph)
             continue;
         const auto &camera = graph->GetCachedCameraView();
-        if (camera.worldId == world && !camera.renderToTexture)
+        if (camera.worldId == world && !camera.renderToTexture) {
             graph->QueueMeshMaterials(materials);
+            matchedGraph = true;
+        }
+    }
+    if (!matchedGraph) {
+        auto &pending = m_pendingWorldMeshMaterialHints[world];
+        for (const auto &material : materials) {
+            if (material)
+                pending.emplace_back(material);
+        }
     }
 }
 
@@ -506,9 +534,6 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
     snapshot.pendingReadbackBytes = transferStats.pendingReadbackBytes;
     snapshot.pendingReadbackCount = transferStats.pendingReadbackCount;
     snapshot.pendingGpuTransferCount = transferStats.pendingGpuTransferCount;
-    const auto &manager = SceneManager::Instance();
-    snapshot.emptyWorldDrainPending =
-        m_pendingEmptyWorldDrain && manager.GetSceneCount() == 0 && !manager.IsRuntimeWorldManagementActive();
     snapshot.uploadTimelineEnabled = transferStats.uploadTimelineEnabled;
     snapshot.timelineUploadPublicationCount = transferStats.timelineUploadPublicationCount;
     snapshot.deviceWaitIdleCount = m_vkCore->GetDeviceWaitIdleCount();
@@ -533,6 +558,12 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
     snapshot.materialDescriptorSetCount = materialResidency.descriptorSetCount;
     snapshot.pendingMaterialTextureDescriptorSetCount = materialResidency.pendingTextureDescriptorSetCount;
     snapshot.retiredMaterialDescriptorSetCount = materialResidency.retiredDescriptorSetCount;
+    // A bounded drain (or a nonblocking explicit Tick) may return with
+    // the previous scene's frame, or its descriptor retirements, in flight.
+    const auto &manager = SceneManager::Instance();
+    snapshot.emptyWorldDrainPending = manager.GetSceneCount() == 0 && !manager.IsRuntimeWorldManagementActive() &&
+                                      (m_pendingEmptyWorldDrain || m_vkCore->GetRetirementQueue().PendingCount() != 0 ||
+                                       snapshot.retiredMaterialDescriptorSetCount != 0);
     snapshot.materialDescriptorPoolCount = materialResidency.descriptorPoolCount;
     snapshot.materialPipelineCount = materialResidency.pipelineCount;
     snapshot.runtimeMeshEntryCount = m_vkCore->Residency().GetRuntimeMeshGpuEntryCount();
